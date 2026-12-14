@@ -16,7 +16,8 @@ jobs:
       matrix:
         platform: [x86, x64, ARM, ARM64]
         configuration: [Debug, Release]
-    runs-on: windows-latest
+    # TODO: Explore building on VS2026, likely meaning we need to drop MSVC 32-bit support.
+    runs-on: windows-2022
 
     steps:
       - name: Checkout
