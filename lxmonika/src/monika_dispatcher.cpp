@@ -427,6 +427,126 @@ MapCreateThread(
         return STATUS_INVALID_PARAMETER;
     }
 
+    // RS1 introduces an ABI break for PS_PICO_THREAD_ATTRIBUTES on x64 Windows.
+    // Handle these shenanigans here.
+    union
+    {
+        PS_PICO_THREAD_ATTRIBUTES Default;
+        PS_PICO_THREAD_ATTRIBUTES_TH1 Th1;
+        PS_PICO_THREAD_ATTRIBUTES_RS1 Rs1;
+    } psThreadAttributes;
+
+#define MA_PICO_FIELDS(Shared, Rs1Only, Last)   \
+    Shared(Process)                             \
+    Shared(UserStack)                           \
+    Shared(StartRoutine)                        \
+    Shared(StartParameter1)                     \
+    Shared(StartParameter2)                     \
+    Shared(UserFsBase)                          \
+    Shared(UserGsBase)                          \
+    Rs1Only(UserFsSeg)                          \
+    Rs1Only(UserGsSeg)                          \
+    Rs1Only(Rax)                                \
+    Rs1Only(Rbx)                                \
+    Rs1Only(Rcx)                                \
+    Rs1Only(Rdx)                                \
+    Rs1Only(Rdi)                                \
+    Rs1Only(Rsi)                                \
+    Rs1Only(Rbp)                                \
+    Rs1Only(R8)                                 \
+    Rs1Only(R9)                                 \
+    Rs1Only(R10)                                \
+    Rs1Only(R11)                                \
+    Rs1Only(R12)                                \
+    Rs1Only(R13)                                \
+    Rs1Only(R14)                                \
+    Rs1Only(R15)                                \
+    Last(Context)
+
+#define MA_PICO_BIND(Field) Field,
+#define MA_PICO_BIND_LAST(Field) Field
+#define MA_PICO_SKIP(Field)
+#define MA_PICO_HAS_FIELD(Field) && requires(T Attributes) { Attributes.Field; }
+#define MA_PICO_COPY(Field) attributes.Field = (decltype(attributes.Field))Source.Field;
+
+    const auto CopyThreadAttributes = [&](auto& SystemAttributes, PVOID*& SystemContext)
+    {
+        using TH1 = decltype(SystemAttributes.Th1);
+        using RS1 = decltype(SystemAttributes.Rs1);
+
+        if constexpr (MaDetails::IsSameType<TH1, RS1>::Value)
+        {
+            // For most archs, there is no ABI break. The two names are typedefs to the same struct.
+            SystemAttributes.Default = *ThreadAttributes;
+            SystemContext = &SystemAttributes.Default.Context;
+        }
+        else
+        {
+            // Check both the named fields and the number of fields in each layout.
+            constexpr auto CheckFields = []<typename T>() consteval
+            {
+                if constexpr (MaDetails::IsSameType<T, TH1>::Value)
+                {
+                    static_assert(true MA_PICO_FIELDS(
+                        MA_PICO_HAS_FIELD, MA_PICO_SKIP, MA_PICO_HAS_FIELD
+                    ));
+                    [[maybe_unused]] const auto [
+                        MA_PICO_FIELDS(MA_PICO_BIND, MA_PICO_SKIP, MA_PICO_BIND_LAST)
+                    ] = T{};
+                }
+                else
+                {
+                    static_assert(true MA_PICO_FIELDS(
+                        MA_PICO_HAS_FIELD, MA_PICO_HAS_FIELD, MA_PICO_HAS_FIELD
+                    ));
+                    [[maybe_unused]] const auto [
+                        MA_PICO_FIELDS(MA_PICO_BIND, MA_PICO_BIND, MA_PICO_BIND_LAST)
+                    ] = T{};
+                }
+            };
+            CheckFields.template operator()<TH1>();
+            CheckFields.template operator()<RS1>();
+
+            const auto Convert = []<typename Destination>(const auto& Source) -> Destination
+            {
+                // RS1-only fields start at zero when translating from TH1.
+                Destination attributes{};
+                MA_PICO_FIELDS(MA_PICO_COPY, MA_PICO_SKIP, MA_PICO_COPY)
+                return attributes;
+            };
+
+            const BOOLEAN bProviderAtLeastRs1 =
+                MA_PROVIDER_AT_LEAST(ProviderIndex, NTDDI_WIN10_RS1);
+            const auto* pProviderTh1 = (const TH1*)ThreadAttributes;
+            const auto* pProviderRs1 = (const RS1*)ThreadAttributes;
+
+            if (MA_SYSTEM_AT_LEAST(NTDDI_WIN10_RS1))
+            {
+                SystemAttributes.Rs1 = bProviderAtLeastRs1
+                    ? *pProviderRs1
+                    : Convert.template operator()<RS1>(*pProviderTh1);
+                SystemContext = &SystemAttributes.Rs1.Context;
+            }
+            else // TH1
+            {
+                SystemAttributes.Th1 = bProviderAtLeastRs1
+                    ? Convert.template operator()<TH1>(*pProviderRs1)
+                    : *pProviderTh1;
+                SystemContext = &SystemAttributes.Th1.Context;
+            }
+        }
+    };
+
+    PVOID* pSystemThreadAttributesContext = NULL;
+    CopyThreadAttributes(psThreadAttributes, pSystemThreadAttributesContext);
+
+#undef MA_PICO_COPY
+#undef MA_PICO_HAS_FIELD
+#undef MA_PICO_SKIP
+#undef MA_PICO_BIND_LAST
+#undef MA_PICO_BIND
+#undef MA_PICO_FIELDS
+
     BOOLEAN bBelongsToProvider = FALSE;
 
     {
@@ -454,7 +574,7 @@ MapCreateThread(
     }
 
     PMA_CONTEXT pContext = MapAllocateContext(
-        ProviderIndex, ThreadAttributes->Context, CreateInfo
+        ProviderIndex, *pSystemThreadAttributesContext, CreateInfo
     );
     if (pContext == NULL)
     {
@@ -462,7 +582,7 @@ MapCreateThread(
     }
     AUTO_RESOURCE(pContext, MapFreeContext);
 
-    ThreadAttributes->Context = pContext;
+    *pSystemThreadAttributesContext = pContext;
 
     NTSTATUS status;
     HANDLE hdlThread = NULL;
@@ -470,15 +590,15 @@ MapCreateThread(
     if (MA_SYSTEM_AT_LEAST(NTDDI_WIN10_RS2))
     {
         status = ((PS_PICO_CREATE_THREAD_RS2*)(PVOID)MapOriginalRoutines.CreateThread)(
-            ThreadAttributes, CreateInfo, &hdlThread);
+            &psThreadAttributes.Default, CreateInfo, &hdlThread);
     }
     else // TH1
     {
         status = ((PS_PICO_CREATE_THREAD_TH1*)(PVOID)MapOriginalRoutines.CreateThread)(
-            ThreadAttributes, &hdlThread);
+            &psThreadAttributes.Default, &hdlThread);
     }
 
-    ThreadAttributes->Context = pContext->Context;
+    *pSystemThreadAttributesContext = pContext->Context;
 
     MA_RETURN_IF_FAIL(status);
     AUTO_RESOURCE(hdlThread, [](auto hdl)
